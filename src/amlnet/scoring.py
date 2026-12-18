@@ -6,7 +6,9 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, IsolationForest
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
+
+from .explain import expected_calibration_error, platt_apply, platt_fit
 
 FEATURES = ["account_age_days", "out_amt", "in_amt", "in_degree", "out_degree", "fan_in_ratio",
             "pass_through_ratio", "median_dwell_h", "near_threshold_n", "cash_out_amt", "pagerank",
@@ -26,11 +28,18 @@ def apply_rules(f: pd.DataFrame) -> pd.DataFrame:
     return hits
 
 
-def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, seed: int = 0) -> tuple[pd.DataFrame, dict]:
-    """Return per-account scores and holdout metrics.
+def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, seed: int = 0,
+          return_model: bool = False):
+    """Return per-account scores and holdout metrics (and the fitted model if asked).
 
     `labels` are the noisy historical outcomes (past STR filings) used for training;
     `truth` (known only in simulation) is used for evaluation on the holdout.
+
+    `str_probability` is the model score after Platt scaling fitted on 5-fold
+    out-of-fold training predictions. It is monotonic in `model_proba`, so the
+    alert ranking is unchanged; it exists so a "0.6" on an alert means roughly
+    6 in 10 such alerts historically led to an STR. It is calibrated to STR
+    outcomes, not to true mule status: if past STRs missed mules, it understates.
     """
     truth = labels if truth is None else truth
     X = f[FEATURES].astype(float)
@@ -38,14 +47,19 @@ def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, se
     anomaly = -iso.score_samples(X)
 
     tr_idx, te_idx = train_test_split(X.index, test_size=0.4, stratify=labels, random_state=seed)
-    clf = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.08, random_state=seed)
+    params = dict(max_iter=200, learning_rate=0.08, random_state=seed)
+    clf = HistGradientBoostingClassifier(**params)
     clf.fit(X.loc[tr_idx], labels.loc[tr_idx])
     proba = pd.Series(clf.predict_proba(X)[:, 1], index=X.index)
+    oof = cross_val_predict(HistGradientBoostingClassifier(**params), X.loc[tr_idx], labels.loc[tr_idx],
+                            cv=StratifiedKFold(5, shuffle=True, random_state=seed), method="predict_proba")[:, 1]
+    platt = platt_fit(oof, labels.loc[tr_idx].to_numpy())
 
     rules = apply_rules(f)
     out = rules.copy()
     out["anomaly"] = (anomaly - anomaly.min()) / (anomaly.max() - anomaly.min())
     out["model_proba"] = proba
+    out["str_probability"] = platt_apply(proba.to_numpy(), platt)
     out["risk_score"] = 0.6 * out["model_proba"] + 0.25 * out["anomaly"] + 0.15 * (out["rule_hits"] / len(RULES))
     out["is_holdout"] = out.index.isin(te_idx)
 
@@ -56,7 +70,13 @@ def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, se
     metrics["rules_only_alerts"] = int((hold["rule_hits"] >= 2).sum())
     metrics["rules_only_recall"] = float(hold.loc[hold["rule_hits"] >= 2, "label"].sum() / max(hold["label"].sum(), 1))
     metrics["holdout_mules"] = int(hold["label"].sum())
+    hl = labels.loc[hold.index].to_numpy()
+    metrics["ece_raw_vs_str"] = expected_calibration_error(hl, hold["model_proba"])
+    metrics["ece_calibrated_vs_str"] = expected_calibration_error(hl, hold["str_probability"])
+    metrics["ece_calibrated_vs_truth"] = expected_calibration_error(hold["label"], hold["str_probability"])
     metrics = {(f"precision@{k}" if isinstance(k, int) else k): round(v, 3) for k, v in metrics.items()}
+    if return_model:
+        return out, metrics, {"model": clf, "platt": platt, "features": FEATURES}
     return out, metrics
 
 
