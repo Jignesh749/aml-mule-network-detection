@@ -28,6 +28,10 @@ FEATURE_TEXT = {
     "cash_out_amt": ("cash withdrawn", "${:,.0f}"),
     "pagerank": ("network centrality (PageRank x1e4)", "{:.2f}"),
     "dest_concentration": ("share of outflow to top recipient", "{:.0%}"),
+    "nbr_dst_in_degree": ("recipients' distinct senders (value-weighted)", "{:.0f}"),
+    "nbr_dst_cash_out_share": ("recipients' cash-out share (value-weighted)", "{:.0%}"),
+    "nbr_src_new_acct_share": ("inflow from accounts < 180 days old", "{:.0%}"),
+    "nbr_src_fast_dwell_share": ("inflow from fast-forwarding accounts", "{:.0%}"),
 }
 
 

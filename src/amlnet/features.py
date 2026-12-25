@@ -49,3 +49,44 @@ def account_features(accounts: pd.DataFrame, tx: pd.DataFrame) -> pd.DataFrame:
     dest_conc = tx.groupby(["src", "dst"])["amount"].sum().groupby(level=0).apply(lambda s: s.max() / s.sum())
     f["dest_concentration"] = dest_conc.reindex(f.index).fillna(0)
     return f
+
+
+RELATIONAL_FEATURES = ["nbr_dst_in_degree", "nbr_dst_cash_out_share", "nbr_src_new_acct_share",
+                       "nbr_src_fast_dwell_share"]
+
+
+def relational_features(f: pd.DataFrame, tx: pd.DataFrame, new_acct_days: int = 180,
+                        fast_dwell_h: float = 24.0) -> pd.DataFrame:
+    """One-hop, value-weighted aggregates of counterparties' own features.
+
+    A mule looks ordinary on some per-account features but sits next to
+    unusual accounts: it pays a collector that receives from many accounts and
+    cashes out, and a collector is paid by new, fast-forwarding accounts. These
+    are GraphSAGE-style mean aggregations computed as plain group-bys, so they
+    port to SQL/Spark unchanged. They use no labels, so there is no leakage
+    from STR outcomes of neighbours into the holdout.
+
+    - nbr_dst_in_degree: outflow-weighted mean in-degree of the accounts paid
+    - nbr_dst_cash_out_share: outflow-weighted mean of recipients' cash-out / outflow
+    - nbr_src_new_acct_share: share of inflow value from accounts < `new_acct_days` old
+    - nbr_src_fast_dwell_share: share of inflow value from accounts with median dwell < `fast_dwell_h`
+    """
+    edges = tx[tx["dst"] != "CASH_OUT"].groupby(["src", "dst"], as_index=False)["amount"].sum()
+    node = pd.DataFrame({
+        "in_degree": f["in_degree"],
+        "cash_out_share": (f["cash_out_amt"] / f["out_amt"].replace(0, np.nan)).fillna(0).clip(0, 1),
+        "is_new": (f["account_age_days"] < new_acct_days).astype(float),
+        "is_fast": (f["median_dwell_h"] < fast_dwell_h).astype(float),
+    })
+
+    def wmean(key: str, other: str, cols: list[str]) -> pd.DataFrame:
+        e = edges.join(node[cols], on=other).dropna(subset=cols)
+        w = e["amount"]
+        num = e[cols].mul(w, axis=0).groupby(e[key]).sum()
+        return num.div(w.groupby(e[key]).sum(), axis=0)
+
+    out = wmean("src", "dst", ["in_degree", "cash_out_share"]).add_prefix("nbr_dst_")
+    inn = wmean("dst", "src", ["is_new", "is_fast"])
+    inn.columns = ["nbr_src_new_acct_share", "nbr_src_fast_dwell_share"]
+    r = pd.DataFrame(index=f.index).join(out).join(inn).fillna(0)
+    return r[RELATIONAL_FEATURES]
