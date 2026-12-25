@@ -6,6 +6,7 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, IsolationForest
+from sklearn.metrics import average_precision_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
 
 from .explain import expected_calibration_error, platt_apply, platt_fit
@@ -29,11 +30,20 @@ def apply_rules(f: pd.DataFrame) -> pd.DataFrame:
 
 
 def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, seed: int = 0,
-          return_model: bool = False):
+          return_model: bool = False, features: list[str] | None = None,
+          oof_train_scores: bool = True):
     """Return per-account scores and holdout metrics (and the fitted model if asked).
 
     `labels` are the noisy historical outcomes (past STR filings) used for training;
     `truth` (known only in simulation) is used for evaluation on the holdout.
+
+    `features` defaults to the per-account FEATURES; pass FEATURES + RELATIONAL_FEATURES
+    (after joining `relational_features`) to add one-hop neighbourhood aggregates.
+
+    With `oof_train_scores` (default) accounts in the training split are scored by
+    the 5-fold out-of-fold models rather than the model fitted on them, so the
+    whole population is scored as unseen data would be. Holdout metrics are
+    unaffected; ring expansion, which uses every account, is.
 
     `str_probability` is the model score after Platt scaling fitted on 5-fold
     out-of-fold training predictions. It is monotonic in `model_proba`, so the
@@ -42,7 +52,8 @@ def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, se
     outcomes, not to true mule status: if past STRs missed mules, it understates.
     """
     truth = labels if truth is None else truth
-    X = f[FEATURES].astype(float)
+    features = FEATURES if features is None else list(features)
+    X = f[features].astype(float)
     iso = IsolationForest(n_estimators=300, contamination=0.03, random_state=seed).fit(X)
     anomaly = -iso.score_samples(X)
 
@@ -55,6 +66,12 @@ def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, se
                             cv=StratifiedKFold(5, shuffle=True, random_state=seed), method="predict_proba")[:, 1]
     platt = platt_fit(oof, labels.loc[tr_idx].to_numpy())
 
+    if oof_train_scores:
+        # A model scoring the accounts it was trained on memorises the label noise:
+        # mules with no past STR are fitted towards 0 and fall out of ring expansion.
+        # Training accounts therefore get their out-of-fold score instead.
+        proba.loc[tr_idx] = oof
+
     rules = apply_rules(f)
     out = rules.copy()
     out["anomaly"] = (anomaly - anomaly.min()) / (anomaly.max() - anomaly.min())
@@ -66,6 +83,7 @@ def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, se
     hold = out[out["is_holdout"]].join(truth.rename("label"))
     metrics = {k: precision_at_k(hold, k) for k in (10, 25, 50)}
     metrics["recall@50"] = recall_at_k(hold, 50)
+    metrics["average_precision"] = float(average_precision_score(hold["label"], hold["risk_score"]))
     metrics["rules_only_precision"] = float(hold.loc[hold["rule_hits"] >= 2, "label"].mean()) if (hold["rule_hits"] >= 2).any() else 0.0
     metrics["rules_only_alerts"] = int((hold["rule_hits"] >= 2).sum())
     metrics["rules_only_recall"] = float(hold.loc[hold["rule_hits"] >= 2, "label"].sum() / max(hold["label"].sum(), 1))
@@ -76,7 +94,7 @@ def score(f: pd.DataFrame, labels: pd.Series, truth: pd.Series | None = None, se
     metrics["ece_calibrated_vs_truth"] = expected_calibration_error(hold["label"], hold["str_probability"])
     metrics = {(f"precision@{k}" if isinstance(k, int) else k): round(v, 3) for k, v in metrics.items()}
     if return_model:
-        return out, metrics, {"model": clf, "platt": platt, "features": FEATURES}
+        return out, metrics, {"model": clf, "platt": platt, "features": features}
     return out, metrics
 
 
@@ -89,13 +107,25 @@ def recall_at_k(df: pd.DataFrame, k: int) -> float:
 
 
 def expand_rings(g: nx.DiGraph, scores: pd.DataFrame, seed_threshold: float = 0.6,
-                 member_threshold: float = 0.35, min_edge_amount: float = 5_000) -> list[set[str]]:
+                 member_threshold: float = 0.35, min_edge_amount: float = 5_000,
+                 hub_min_seeds: int | None = 2) -> list[set[str]]:
     """Group high-risk accounts into candidate rings: connected components of the
     subgraph of moderately risky accounts joined by material money flows, keeping
-    only components that contain at least one strong seed."""
+    only components that contain at least one strong seed.
+
+    Rings are usually stars around a collector, and the collector's own score can be
+    unremarkable (it receives from few accounts and pays out in cash). If it falls
+    below `member_threshold` the star breaks into isolated mules and no case is
+    opened. With `hub_min_seeds`, any account receiving material flows from at least
+    that many seeds is added as a member (shared-counterparty expansion)."""
+    seeds = set(scores.index[scores["risk_score"] >= seed_threshold])
     risky = set(scores.index[scores["risk_score"] >= member_threshold]) & set(g.nodes)
+    if hub_min_seeds:
+        for v in (set(scores.index) & set(g.nodes)) - risky:  # accounts only, never CASH_OUT
+            n = sum(1 for u in g.predecessors(v) if u in seeds and g[u][v]["weight"] >= min_edge_amount)
+            if n >= hub_min_seeds:
+                risky.add(v)
     sub = nx.Graph()
     sub.add_nodes_from(risky)
     sub.add_edges_from((u, v) for u, v, d in g.subgraph(risky).edges(data=True) if d["weight"] >= min_edge_amount)
-    seeds = set(scores.index[scores["risk_score"] >= seed_threshold])
     return [c for c in nx.connected_components(sub) if c & seeds and len(c) >= 2]
