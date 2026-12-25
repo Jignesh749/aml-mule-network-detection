@@ -9,8 +9,8 @@ import pandas as pd
 
 from .data import generate
 from .explain import narrate, reason_codes
-from .features import account_features, build_graph
-from .scoring import RULES, expand_rings, score
+from .features import RELATIONAL_FEATURES, account_features, build_graph, relational_features
+from .scoring import FEATURES, RULES, expand_rings, score
 
 
 def case_narrative(ring: set[str], f: pd.DataFrame, s: pd.DataFrame, tx: pd.DataFrame, llm=None) -> dict:
@@ -43,8 +43,10 @@ def main(argv=None):
 
     accounts, tx = generate(a.accounts, a.rings)
     f = account_features(accounts, tx)
+    f = f.join(relational_features(f, tx))
     acc = accounts.set_index("account_id").reindex(f.index)
-    s, metrics, art = score(f, acc["str_filed"], truth=acc["is_mule"], return_model=True)
+    s, metrics, art = score(f, acc["str_filed"], truth=acc["is_mule"], return_model=True,
+                             features=FEATURES + RELATIONAL_FEATURES)
     top = s.sort_values("risk_score", ascending=False).head(100).index
     s = s.join(reason_codes(art["model"], f[art["features"]].astype(float), top, art["features"]))
     rings = expand_rings(build_graph(tx), s)
